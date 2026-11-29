@@ -13,7 +13,10 @@
     "eslint:fix": "eslint --cache --ext .js,.ts . --fix",
     "ci": "run-p eslint test",
     "build": "tsc",
-    "start": "http-server -p 8080 ./"
+    "start": "http-server -p 8080 ./",
+    "prebuild": "run-script-os",
+    "prebuild:win32": "if exist dist rmdir /s /q dist",
+    "prebuild:default": "rm -rf ./dist"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -26,6 +29,7 @@
     "jest": "^30.5.2",
     "npm-run-all": "^4.1.5",
     "prettier": "^3.10.1",
+    "run-script-os": "^1.1.6",
     "ts-jest": "^29.4.15",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
