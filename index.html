@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ja">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta name="theme-color" content="#f5f2eb" />
+        <title>リスナー身長フルマラソン</title>
+        <link rel="stylesheet" href="./style.css" />
+        <script type="module" src="./dist/src/index.js"></script>
+    </head>
+    <body>
+        <main class="dashboard">
+            <header class="topbar">
+                <a class="brand" href="./index.html"><span class="brand-mark">R</span> RUNNING TOTAL <span class="brand-jp">リスナー身長フルマラソン</span></a>
+                <span class="source-status" id="source-status">手動入力</span>
+            </header>
+            <section class="hero">
+                <div class="hero-copy"><p class="eyebrow">COMMUNITY CHALLENGE · 42.195 KM</p><h1>みんなの身長で、<br /><em>フルマラソン。</em></h1><p class="lead">ひとりひとりの身長をつないで、ゴールを目指そう。</p></div>
+                <div class="hero-stat"><span class="stat-label">TOTAL DISTANCE</span><strong id="total-height">0.00 km</strong><span class="stat-sub"><span id="entry-count">0 人</span>が参加中</span></div>
+            </section>
+            <section class="panel source-panel">
+                <div class="panel-heading"><div><span class="eyebrow">COMMENT SOURCE</span><h2>コメント取得設定</h2></div><span class="pill">取得元を選択</span></div>
+                <div class="source-select-row"><label for="source-mode">コメント取得方法</label><select id="source-mode"><option value="manual">手動入力のみ</option><option value="onecomme">わんコメ</option><option value="youtube">YouTube API</option></select><span id="connection-status" class="connection-status">未接続</span></div>
+                <div id="onecomme-settings" class="source-settings" hidden><p class="hint">わんコメを起動した状態で接続してください。通常は初期値のままで使用できます。</p><div class="source-fields"><label>ホスト<input id="onecomme-host" type="text" value="localhost" /></label><label>ポート<input id="onecomme-port" type="number" min="1" max="65535" value="11180" /></label><button id="connect-onecomme" class="secondary-button" type="button">わんコメに接続</button></div><p class="source-credit">コメント取得にわんコメのテンプレート用SDKを使用します。</p></div>
+                <div id="youtube-settings" class="source-settings" hidden><p class="hint">Google CloudでYouTube Data API v3を有効化してOAuthクライアントIDを作成し、配信者のGoogleアカウントで認証してください。</p><div class="source-fields youtube-fields"><label>OAuthクライアントID<input id="youtube-client-id" type="text" placeholder="xxxx.apps.googleusercontent.com" /></label><label>ライブ配信URLまたは動画ID<input id="youtube-video" type="text" placeholder="https://www.youtube.com/watch?v=..." /></label><button id="connect-youtube" class="secondary-button" type="button">YouTubeに接続</button></div><p class="source-credit">OAuthトークンはこのページ内だけで使用し、保存しません。</p></div>
+            </section>
+            <section class="progress-card" aria-label="ゴールまでの進捗">
+                <div class="progress-head"><div><span class="eyebrow">THE FINISH LINE</span><h2>ゴールまであと <span id="remaining">42,195 m</span></h2></div><div class="goal-controls"><label for="multiplier">倍率</label><input id="multiplier" type="number" min="0.01" max="4.00" step="0.01" value="1.00" aria-label="ゴール距離の倍率" /><span>倍</span><strong id="progress-percent">0.0%</strong></div></div>
+                <div class="track"><div id="progress-bar" class="track-fill"></div><span class="start-dot"></span><span class="finish-flag">🏁</span></div>
+                <div class="track-labels"><span>START</span><span id="goal-distance">42,195 m</span></div>
+            </section>
+            <section class="content-grid">
+                <div class="panel entry-panel"><div class="panel-heading"><div><span class="eyebrow">MANUAL ENTRY</span><h2>身長を追加</h2></div><span class="pill">手動入力</span></div>
+                    <form id="height-form" class="form-stack"><label>リスナー名<input id="runner-name" type="text" maxlength="24" placeholder="例：さくらさん" /></label><label>身長 <span class="unit">cm</span><input id="runner-height" type="number" min="50" max="250" required placeholder="170" /></label><button class="primary-button" type="submit">＋ 記録に追加</button><p id="manual-result" class="comment-result" aria-live="polite"></p></form>
+                    <div class="divider"></div><span class="eyebrow">AUTOMATIC COMMENT DETECTION</span><h3>コメントから身長を検出</h3><p class="hint">コメント本文の「170.5cm」のような数字を検出します。配信コメント連携から受け取った本文をここで判定できます。</p><form id="comment-form" class="comment-form"><input id="comment-name" type="text" maxlength="24" placeholder="リスナー名（任意）" aria-label="リスナー名" /><div class="copy-row"><input id="comment-text" type="text" placeholder="コメント本文（例：身長は170.5cmです）" required aria-label="コメント本文" /><button type="submit" class="secondary-button">検出</button></div><p id="comment-result" class="comment-result" aria-live="polite"></p></form>
+                </div>
+                <div class="panel list-panel"><div class="panel-heading"><div><span class="eyebrow">RUNNERS</span><h2>参加者</h2></div><button id="clear-button" class="quiet-button" type="button">リセット</button></div><p class="hint list-hint">各記録の「除外」で合計から外し、「戻す」で再計上できます。同じ名前・アカウントは1回のみ記録します。</p><ul id="entry-list" class="entry-list"></ul><div class="obs-note"><span>◉</span><div><b>OBSブラウザーソース</b><p>このページのURL末尾に <code>?overlay</code> を付けると、配信用表示になります。</p></div></div></div>
+            </section>
+            <footer>ONE HEIGHT AT A TIME <span>·</span> みんなでつなぐ 42.195 km</footer>
+        </main>
+    </body>
+</html>
