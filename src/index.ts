@@ -44,6 +44,7 @@ let youtubeAccessToken = '';
 let youtubePageToken = '';
 let youtubePollTimer = 0;
 let youtubeFirstPoll = true;
+let latestEntryId: string | null = null;
 const isIncluded = (entry: Entry) => entry.included !== false;
 const total = () => entries.filter(isIncluded).reduce((sum, entry) => sum + entry.height, 0);
 const yen = (n: number) => new Intl.NumberFormat('ja-JP').format(n);
@@ -78,12 +79,17 @@ function render() {
     const progress = Math.min((meters / goalMeters) * 100, 100);
     const value = $('#total-height');
     if (value) value.textContent = `${(meters / 1000).toFixed(2)} km`;
+    const statGoal = $('#stat-goal');
+    if (statGoal) statGoal.textContent = `/ ${new Intl.NumberFormat('ja-JP', { maximumFractionDigits: 3 }).format(goalMeters / 1000)} km`;
     const count = $('#entry-count');
     if (count) count.textContent = `${yen(entries.filter(isIncluded).length)} 人`;
     const remaining = $('#remaining');
     if (remaining) remaining.textContent = metersText(Math.max(0, goalMeters - meters));
     const bar = $('#progress-bar');
     if (bar) bar.style.width = `${progress}%`;
+    $('.track')?.style.setProperty('--progress', `${progress}%`);
+    document.body.classList.toggle('is-finished', progress >= 100);
+    renderLatestEntry();
     const percent = $('#progress-percent');
     if (percent) percent.textContent = `${progress.toFixed(1)}%`;
     const goalLabel = $('#goal-distance');
@@ -94,6 +100,23 @@ function render() {
     if (list) {
         list.innerHTML = entries.slice().reverse().map(entry => `<li class="${isIncluded(entry) ? '' : 'excluded'}"><span>${escapeHtml(entry.name)}${entry.source === 'comment' ? '<small>コメント</small>' : ''}</span><b>${entry.height} cm</b><button class="entry-toggle" type="button" data-entry-id="${escapeHtml(entry.id)}">${isIncluded(entry) ? '除外' : '戻す'}</button></li>`).join('') || '<li class="empty">まだ参加者はいません</li>';
     }
+}
+function renderLatestEntry() {
+    const latest = entries.filter(isIncluded).at(-1);
+    const chip = $('#latest-entry');
+    if (!chip) return;
+    chip.hidden = !latest;
+    const name = $('#latest-name');
+    if (name) name.textContent = latest?.name ?? '';
+    const height = $('#latest-height');
+    if (height) height.textContent = latest ? `+${latest.height} cm` : '';
+    const id = latest?.id ?? '';
+    if (latest && latestEntryId !== null && latestEntryId !== id) {
+        chip.classList.remove('is-new');
+        void chip.offsetWidth;
+        chip.classList.add('is-new');
+    }
+    latestEntryId = id;
 }
 function escapeHtml(value: string) {
     return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char);
@@ -393,5 +416,16 @@ $('#copy-url')?.addEventListener('click', async () => {
 const urlField = $('#participant-url') as HTMLInputElement | null;
 if (urlField) urlField.value = `${location.href.replace(/(?:index\.html)?(?:\?.*)?$/, '')}submit.html`;
 
-if (new URLSearchParams(location.search).has('overlay')) document.body.classList.add('overlay-mode');
+const settingsToggle = $('#overlay-settings-toggle');
+settingsToggle?.addEventListener('click', () => {
+    const open = document.body.classList.toggle('overlay-settings-open');
+    settingsToggle.setAttribute('aria-expanded', String(open));
+    settingsToggle.setAttribute('aria-label', open ? '設定を閉じる' : '設定を開く');
+    settingsToggle.textContent = open ? '✕' : '⚙';
+});
+
+if (new URLSearchParams(location.search).has('overlay')) {
+    document.documentElement.classList.add('overlay-root');
+    document.body.classList.add('overlay-mode');
+}
 render();

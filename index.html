@@ -15,8 +15,8 @@
                 <span class="source-status" id="source-status">手動入力</span>
             </header>
             <section class="hero">
-                <div class="hero-copy"><p class="eyebrow">COMMUNITY CHALLENGE · 42.195 KM</p><h1>みんなの身長で、<br /><em>フルマラソン。</em></h1><p class="lead">ひとりひとりの身長をつないで、ゴールを目指そう。</p></div>
-                <div class="hero-stat"><span class="stat-label">TOTAL DISTANCE</span><strong id="total-height">0.00 km</strong><span class="stat-sub"><span id="entry-count">0 人</span>が参加中</span></div>
+                <div class="hero-copy"><p class="eyebrow">COMMUNITY CHALLENGE · 42.195 KM</p><h1>みんなの身長で、<br /><em>フルマラソン。</em></h1><p class="latest-entry" id="latest-entry" hidden><span class="latest-tag">NEW</span><span id="latest-name"></span><b id="latest-height"></b></p><p class="lead">ひとりひとりの身長をつないで、ゴールを目指そう。</p></div>
+                <div class="hero-stat"><span class="stat-label">TOTAL DISTANCE</span><strong id="total-height">0.00 km</strong><span class="stat-goal" id="stat-goal">/ 42.195 km</span><span class="stat-sub"><span id="entry-count">0 人</span>が参加中</span></div>
             </section>
             <section class="panel source-panel">
                 <div class="panel-heading"><div><span class="eyebrow">COMMENT SOURCE</span><h2>コメント取得設定</h2></div><span class="pill">取得元を選択</span></div>
@@ -25,10 +25,11 @@
                 <div id="youtube-settings" class="source-settings" hidden><p class="hint">Google CloudでYouTube Data API v3を有効化してOAuthクライアントIDを作成し、配信者のGoogleアカウントで認証してください。</p><div class="source-fields youtube-fields"><label>OAuthクライアントID<input id="youtube-client-id" type="text" placeholder="xxxx.apps.googleusercontent.com" /></label><label>ライブ配信URLまたは動画ID<input id="youtube-video" type="text" placeholder="https://www.youtube.com/watch?v=..." /></label><button id="connect-youtube" class="secondary-button" type="button">YouTubeに接続</button></div><p class="source-credit">OAuthトークンはこのページ内だけで使用し、保存しません。</p></div>
             </section>
             <section class="progress-card" aria-label="ゴールまでの進捗">
-                <div class="progress-head"><div><span class="eyebrow">THE FINISH LINE</span><h2>ゴールまであと <span id="remaining">42,195 m</span></h2></div><div class="goal-controls"><label for="multiplier">倍率</label><input id="multiplier" type="number" min="0.01" max="4.00" step="0.01" value="1.00" aria-label="ゴール距離の倍率" /><span>倍</span><strong id="progress-percent">0.0%</strong></div></div>
-                <div class="track"><div id="progress-bar" class="track-fill"></div><span class="start-dot"></span><span class="finish-flag">🏁</span></div>
+                <div class="progress-head"><div><span class="eyebrow">THE FINISH LINE</span><h2>ゴールまであと <span id="remaining">42,195 m</span></h2><p class="finish-message">🎉 ゴール達成！</p></div><div class="goal-controls"><label for="multiplier">倍率</label><input id="multiplier" type="number" min="0.01" max="4.00" step="0.01" value="1.00" aria-label="ゴール距離の倍率" /><span>倍</span><strong id="progress-percent">0.0%</strong></div></div>
+                <div class="track"><div id="progress-bar" class="track-fill"></div><span class="start-dot"></span><span class="runner" aria-hidden="true">🏃</span><span class="finish-flag">🏁</span></div>
                 <div class="track-labels"><span>START</span><span id="goal-distance">42,195 m</span></div>
             </section>
+            <button class="overlay-settings-toggle" id="overlay-settings-toggle" type="button" aria-label="設定を開く" aria-expanded="false">⚙</button>
             <section class="content-grid">
                 <div class="panel entry-panel"><div class="panel-heading"><div><span class="eyebrow">MANUAL ENTRY</span><h2>身長を追加</h2></div><span class="pill">手動入力</span></div>
                     <form id="height-form" class="form-stack"><label>リスナー名<input id="runner-name" type="text" maxlength="24" placeholder="例：さくらさん" /></label><label>身長 <span class="unit">cm</span><input id="runner-height" type="number" min="50" max="250" required placeholder="170" /></label><button class="primary-button" type="submit">＋ 記録に追加</button><p id="manual-result" class="comment-result" aria-live="polite"></p></form>
