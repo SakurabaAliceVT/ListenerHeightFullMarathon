@@ -1,10 +1,14 @@
-type Entry = { id: string; name: string; height: number; createdAt: number; identityKeys?: string[]; source?: 'manual' | 'comment'; included?: boolean };
+import { createEntryId, detectHeightFromComment, EntryStore, type StoredEntry as Entry } from './entry-store.js';
+import { createScriptLoader } from './script-loader.js';
+import { YoutubeAttemptGate } from './youtube-attempt.js';
+type EntryResult = 'added' | 'duplicate-message' | 'duplicate-person';
 type SourceSettings = { source: 'manual' | 'onecomme' | 'youtube'; onecommeHost: string; onecommePort: number; youtubeClientId: string; youtubeVideo: string };
 type OneCommeSdk = {
     setup: (config: Record<string, unknown>) => void;
     ready: () => Promise<void>;
     connect: () => Promise<void>;
     subscribe: (subscriber: { action: string; callback: (response: unknown) => void }) => number;
+    unsubscribe: (subscriberId: number) => void;
 };
 declare global {
     interface Window {
@@ -12,17 +16,10 @@ declare global {
         google?: { accounts: { oauth2: { initTokenClient: (options: { client_id: string; scope: string; callback: (response: { access_token?: string; error?: string }) => void }) => { requestAccessToken: () => void } } } };
     }
 }
-export function detectHeightFromComment(comment: string): number | null {
-    const normalized = comment
-        .replace(/[\uFF01-\uFF5E]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-        .replace(/\u3000/g, ' ');
-    const match = normalized.match(/(?:^|[^\d])(\d{3}(?:\.\d{1,})?)\s*cm(?![a-z])/i);
-    if (!match) return null;
-    const height = Number(match[1]);
-    return height >= 50 && height <= 250 ? height : null;
-}
+export { detectHeightFromComment };
 
 const KEY = 'listener-height-marathon.entries.v1';
+const SYNC_KEY = 'listener-height-marathon.entries.sync.v1';
 const MULTIPLIER_KEY = 'listener-height-marathon.multiplier.v1';
 const SOURCE_KEY = 'listener-height-marathon.source.v1';
 const BASE_GOAL_METERS = 42195;
@@ -36,14 +33,18 @@ const readEntries = (): Entry[] => {
         return [];
     }
 };
-let entries = readEntries();
+let entries: Entry[] = [];
+const entryStore = new EntryStore();
+const loadScript = createScriptLoader(document);
 let multiplier = readMultiplier();
-let sourceSettings = readSourceSettings();
+const sourceSettings = readSourceSettings();
 const seenCommentIds = new Set<string>();
-let youtubeAccessToken = '';
-let youtubePageToken = '';
+const inFlightCommentIds = new Set<string>();
 let youtubePollTimer = 0;
-let youtubeFirstPoll = true;
+const youtubeAttempts = new YoutubeAttemptGate<SourceSettings>();
+let oneCommeAttempt = 0;
+let oneCommeSdk: OneCommeSdk | undefined;
+let oneCommeSubscription: number | undefined;
 let latestEntryId: string | null = null;
 const isIncluded = (entry: Entry) => entry.included !== false;
 const total = () => entries.filter(isIncluded).reduce((sum, entry) => sum + entry.height, 0);
@@ -68,10 +69,34 @@ function readSourceSettings(): SourceSettings {
         return { source: 'manual', onecommeHost: 'localhost', onecommePort: 11180, youtubeClientId: '', youtubeVideo: '' };
     }
 }
+const entryChannel = typeof BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel('listener-height-marathon.entries');
 const save = () => {
-    localStorage.setItem(KEY, JSON.stringify(entries));
     render();
+    let notified = false;
+    try {
+        entryChannel?.postMessage('updated');
+        notified = Boolean(entryChannel);
+    } catch {
+        // The storage event below is the fallback notification path.
+    }
+    try {
+        localStorage.setItem(SYNC_KEY, `${Date.now()}-${createEntryId()}`);
+        notified = true;
+    } catch {
+        if (!notified) setConnectionStatus('保存は完了しましたが、他の画面へ更新を通知できませんでした');
+    }
 };
+const refreshEntries = async () => {
+    try {
+        const latest = await entryStore.read(readEntries());
+        entries = latest.entries;
+        render();
+    } catch (error) {
+        setConnectionStatus(error instanceof Error ? error.message : '参加者データを読み込めません');
+    }
+};
+entryChannel?.addEventListener('message', () => void refreshEntries());
+void refreshEntries();
 
 function render() {
     const meters = total() / 100;
@@ -121,29 +146,41 @@ function renderLatestEntry() {
 function escapeHtml(value: string) {
     return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char);
 }
-type AddEntryResult = 'added' | 'duplicate-message' | 'duplicate-person';
 function normalizeName(name: string) {
     return name.normalize('NFKC').toLocaleLowerCase().replace(/[\s\u3000]+/g, '');
 }
-function addEntry(name: string, height: number, externalId?: string, sourcePersonId?: string, detectedComment = false): AddEntryResult {
-    if (externalId && seenCommentIds.has(externalId)) return 'duplicate-message';
-    if (externalId) seenCommentIds.add(externalId);
-    const normalizedName = normalizeName(name);
-    const identityKeys = [
-        ...(sourcePersonId ? [`account:${sourcePersonId}`] : []),
-        ...(normalizedName ? [`name:${normalizedName}`] : []),
-    ];
-    const existingKeys = new Set(entries.flatMap(entry => entry.identityKeys ?? (normalizeName(entry.name) ? [`name:${normalizeName(entry.name)}`] : [])));
-    if (identityKeys.some(key => existingKeys.has(key))) return 'duplicate-person';
-    if (!identityKeys.length) identityKeys.push(`anonymous:${crypto.randomUUID()}`);
-    entries.push({ id: externalId ?? crypto.randomUUID(), name: name.trim() || '匿名ランナー', height, createdAt: Date.now(), identityKeys, source: detectedComment ? 'comment' : 'manual', included: true });
-    save();
-    return 'added';
+async function addEntry(name: string, height: number, externalId?: string, sourcePersonId?: string, detectedComment = false): Promise<EntryResult> {
+    if (externalId && (seenCommentIds.has(externalId) || inFlightCommentIds.has(externalId))) return 'duplicate-message';
+    if (externalId) inFlightCommentIds.add(externalId);
+    try {
+        const normalizedName = normalizeName(name);
+        const identityKeys = [
+            ...(sourcePersonId ? [`account:${sourcePersonId}`] : []),
+            ...(normalizedName ? [`name:${normalizedName}`] : []),
+        ];
+        if (!identityKeys.length) identityKeys.push(`anonymous:${createEntryId()}`);
+        const committed = await entryStore.update(current => {
+            if (externalId && current.some(entry => entry.id === externalId)) return { entries: current, result: 'duplicate-message' as const };
+            const existingKeys = new Set(current.flatMap(entry => entry.identityKeys ?? (normalizeName(entry.name) ? [`name:${normalizeName(entry.name)}`] : [])));
+            if (identityKeys.some(key => existingKeys.has(key))) return { entries: current, result: 'duplicate-person' as const };
+            return {
+                entries: [...current, { id: externalId ?? createEntryId(), name: name.trim() || '匿名ランナー', height, createdAt: Date.now(), identityKeys, source: detectedComment ? 'comment' : 'manual', included: true }],
+                result: 'added' as const,
+            };
+        }, readEntries());
+        entries = committed.entries;
+        if (externalId) seenCommentIds.add(externalId);
+        save();
+        return committed.result ?? 'added';
+    } finally {
+        if (externalId) inFlightCommentIds.delete(externalId);
+    }
 }
 
 window.addEventListener('storage', event => {
-    if (event.key === KEY || event.key === MULTIPLIER_KEY) {
-        entries = readEntries();
+    if (event.key === SYNC_KEY) {
+        void refreshEntries();
+    } else if (event.key === MULTIPLIER_KEY) {
         multiplier = readMultiplier();
         render();
     }
@@ -159,13 +196,19 @@ $('#multiplier')?.addEventListener('input', event => {
 });
 
 const form = $('#height-form') as HTMLFormElement | null;
-form?.addEventListener('submit', event => {
+form?.addEventListener('submit', async event => {
     event.preventDefault();
     const name = ($('#runner-name') as HTMLInputElement).value;
     const height = Number(($('#runner-height') as HTMLInputElement).value);
     if (!Number.isFinite(height) || height < 50 || height > 250) return;
-    const result = addEntry(name, height);
     const message = $('#manual-result');
+    let result: EntryResult;
+    try {
+        result = await addEntry(name, height);
+    } catch (error) {
+        if (message) message.textContent = `記録を保存できませんでした: ${error instanceof Error ? error.message : '保存エラー'}`;
+        return;
+    }
     if (message) message.textContent = result === 'duplicate-person' ? 'この名前はすでに記録されています。' : '';
     if (result !== 'added') return;
     form.reset();
@@ -178,7 +221,8 @@ window.addEventListener('listener-height-comment', event => {
     if (!detail || typeof detail.message !== 'string') return;
     const height = detectHeightFromComment(detail.message);
     if (height === null) return;
-    addEntry(detail.name ?? '', height, undefined, detail.name ? normalizeName(detail.name) : undefined, true);
+    void addEntry(detail.name ?? '', height, undefined, detail.name ? normalizeName(detail.name) : undefined, true)
+        .catch(error => showCommentSaveError(error));
 });
 
 function setConnectionStatus(message: string, connected = false) {
@@ -192,6 +236,12 @@ function setConnectionStatus(message: string, connected = false) {
     if (headerStatus) headerStatus.textContent = connected ? `● ${message}` : sourceSettings.source === 'manual' ? '手動入力' : message;
 }
 
+function showCommentSaveError(error: unknown) {
+    setConnectionStatus(`コメントを保存できませんでした: ${error instanceof Error ? error.message : '保存エラー'}`);
+    const result = $('#comment-result');
+    if (result) result.textContent = 'コメントを保存できませんでした。再度お試しください。';
+}
+
 function persistSourceSettings() {
     localStorage.setItem(SOURCE_KEY, JSON.stringify(sourceSettings));
     const oneCommeSettings = $('#onecomme-settings');
@@ -201,26 +251,27 @@ function persistSourceSettings() {
     setConnectionStatus('未接続');
 }
 
-function loadScript(src: string, id: string) {
-    return new Promise<void>((resolve, reject) => {
-        const existing = document.getElementById(id) as HTMLScriptElement | null;
-        if (existing?.dataset.loaded === 'true') return resolve();
-        const script = existing ?? document.createElement('script');
-        script.id = id;
-        script.src = src;
-        script.async = true;
-        script.onload = () => {
-            script.dataset.loaded = 'true';
-            resolve();
-        };
-        script.onerror = () => reject(new Error(`スクリプトを読み込めません: ${src}`));
-        if (!existing) document.head.append(script);
-    });
+function removeOneCommeSubscription() {
+    if (oneCommeSdk && oneCommeSubscription !== undefined) {
+        try {
+            oneCommeSdk.unsubscribe(oneCommeSubscription);
+        } catch {
+            // A failed unsubscribe must not turn an already-invalid callback active again.
+        }
+    }
+    oneCommeSubscription = undefined;
 }
 
-function consumeComment(name: string, message: string, id: string, sourcePersonId?: string) {
+async function consumeComment(name: string, message: string, id: string, sourcePersonId?: string): Promise<boolean> {
     const height = detectHeightFromComment(message);
-    if (height !== null) addEntry(name, height, id, sourcePersonId, true);
+    if (height === null) return true;
+    try {
+        await addEntry(name, height, id, sourcePersonId, true);
+        return true;
+    } catch (error) {
+        showCommentSaveError(error);
+        return false;
+    }
 }
 
 function consumeOneCommePayload(payload: unknown) {
@@ -235,7 +286,7 @@ function consumeOneCommePayload(payload: unknown) {
     const data = item.data && typeof item.data === 'object' ? (item.data as Record<string, unknown>) : item;
     if (typeof data.comment === 'string') {
         const name = typeof data.displayName === 'string' ? data.displayName : typeof data.name === 'string' ? data.name : '';
-        const id = typeof data.id === 'string' ? `onecomme:${data.id}` : `onecomme:${crypto.randomUUID()}`;
+        const id = typeof data.id === 'string' ? `onecomme:${data.id}` : `onecomme:${createEntryId()}`;
         const userId = typeof data.userId === 'string' ? `onecomme-user:${data.userId}` : undefined;
         consumeComment(name, data.comment, id, userId);
     }
@@ -243,8 +294,10 @@ function consumeOneCommePayload(payload: unknown) {
 
 $('#source-mode')?.addEventListener('change', event => {
     sourceSettings.source = (event.currentTarget as HTMLSelectElement).value as SourceSettings['source'];
+    youtubeAttempts.invalidate();
+    oneCommeAttempt++;
+    removeOneCommeSubscription();
     window.clearTimeout(youtubePollTimer);
-    youtubeAccessToken = '';
     persistSourceSettings();
 });
 const sourceModeSelect = $('#source-mode') as HTMLSelectElement | null;
@@ -262,19 +315,31 @@ persistSourceSettings();
 $('#connect-onecomme')?.addEventListener('click', async () => {
     sourceSettings.onecommeHost = oneCommeHostInput?.value.trim() || 'localhost';
     sourceSettings.onecommePort = Number(oneCommePortInput?.value) || 11180;
+    const settings = { host: sourceSettings.onecommeHost, port: sourceSettings.onecommePort };
+    const attempt = ++oneCommeAttempt;
+    removeOneCommeSubscription();
     persistSourceSettings();
     setConnectionStatus('接続中…');
     try {
-        await loadScript(`http://${sourceSettings.onecommeHost}:${sourceSettings.onecommePort}/templates/preset/__origin/js/onesdk.js`, 'onecomme-sdk');
+        await loadScript(`http://${settings.host}:${settings.port}/templates/preset/__origin/js/onesdk.js`, 'onecomme-sdk');
+        if (attempt !== oneCommeAttempt || sourceSettings.source !== 'onecomme') return;
         const sdk = window.OneSDK;
         if (!sdk) throw new Error('わんコメSDKが見つかりません');
-        sdk.setup({ protocol: 'ws', host: sourceSettings.onecommeHost, port: sourceSettings.onecommePort, mode: 'diff', permissions: ['comments'] });
+        sdk.setup({ protocol: 'ws', host: settings.host, port: settings.port, mode: 'diff', permissions: ['comments'] });
         await sdk.ready();
+        if (attempt !== oneCommeAttempt || sourceSettings.source !== 'onecomme') return;
         await sdk.connect();
-        sdk.subscribe({ action: 'comments', callback: consumeOneCommePayload });
+        if (attempt !== oneCommeAttempt || sourceSettings.source !== 'onecomme') return;
+        oneCommeSdk = sdk;
+        oneCommeSubscription = sdk.subscribe({
+            action: 'comments',
+            callback: payload => {
+                if (attempt === oneCommeAttempt && sourceSettings.source === 'onecomme' && sdk === oneCommeSdk) consumeOneCommePayload(payload);
+            },
+        });
         setConnectionStatus('わんコメ接続中', true);
     } catch (error) {
-        setConnectionStatus(error instanceof Error ? error.message : 'わんコメに接続できません');
+        if (attempt === oneCommeAttempt) setConnectionStatus(error instanceof Error ? error.message : 'わんコメに接続できません');
     }
 });
 
@@ -290,75 +355,112 @@ function extractYoutubeVideoId(value: string) {
     }
 }
 
-async function startYoutubeChat(accessToken: string) {
-    youtubeAccessToken = accessToken;
-    const videoId = extractYoutubeVideoId(sourceSettings.youtubeVideo);
+async function startYoutubeChat(accessToken: string, attempt: ReturnType<typeof youtubeAttempts.begin>) {
+    if (!youtubeAttempts.isCurrent(attempt.id) || sourceSettings.source !== 'youtube') return;
+    const videoId = extractYoutubeVideoId(attempt.settings.youtubeVideo);
     if (!videoId) throw new Error('YouTubeの配信URLまたは動画IDを確認してください');
     const videoResponse = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${encodeURIComponent(videoId)}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    if (!youtubeAttempts.isCurrent(attempt.id)) return;
     const videoData = await videoResponse.json() as { error?: { message?: string }; items?: Array<{ liveStreamingDetails?: { activeLiveChatId?: string } }> };
+    if (!youtubeAttempts.isCurrent(attempt.id)) return;
     if (!videoResponse.ok) throw new Error(videoData.error?.message || 'YouTube配信情報を取得できません');
     const liveChatId = videoData.items?.[0]?.liveStreamingDetails?.activeLiveChatId;
     if (!liveChatId) throw new Error('配信中のライブチャットが見つかりません');
-    youtubePageToken = '';
-    youtubeFirstPoll = true;
     setConnectionStatus('YouTube接続中', true);
-    await pollYoutubeChat(liveChatId);
+    await pollYoutubeChat(liveChatId, '', true, attempt, accessToken);
 }
 
-async function pollYoutubeChat(liveChatId: string) {
-    if (!youtubeAccessToken || sourceSettings.source !== 'youtube') return;
+async function pollYoutubeChat(liveChatId: string, pageToken: string, isFirstPoll: boolean, attempt: ReturnType<typeof youtubeAttempts.begin>, accessToken: string) {
+    if (!accessToken || sourceSettings.source !== 'youtube' || !youtubeAttempts.isCurrent(attempt.id)) return;
     const params = new URLSearchParams({ liveChatId, part: 'snippet,authorDetails', maxResults: '200' });
-    if (youtubePageToken) params.set('pageToken', youtubePageToken);
+    if (pageToken) params.set('pageToken', pageToken);
+    const retryDelay = 5000;
+    let nextPageToken = pageToken;
+    let nextDelay = retryDelay;
+    let nextIsFirstPoll = isFirstPoll;
+    let pageSaved = true;
     try {
-        const response = await fetch(`https://www.googleapis.com/youtube/v3/liveChat/messages?${params}`, { headers: { Authorization: `Bearer ${youtubeAccessToken}` } });
-        const data = await response.json() as { error?: { message?: string }; items?: Array<{ id: string; snippet?: { textMessageDetails?: { messageText?: string } }; authorDetails?: { displayName?: string; channelId?: string; authorChannelId?: { value?: string } } }>; nextPageToken?: string; pollingIntervalMillis?: number };
-        if (!response.ok) throw new Error(data.error?.message || 'YouTubeコメントを取得できません');
-        if (!youtubeFirstPoll) {
-            data.items?.forEach(item => {
-                const message = item.snippet?.textMessageDetails?.messageText;
-                if (message) consumeComment(item.authorDetails?.displayName ?? '', message, `youtube:${item.id}`, item.authorDetails?.channelId ?? item.authorDetails?.authorChannelId?.value);
-            });
+        const response = await fetch(`https://www.googleapis.com/youtube/v3/liveChat/messages?${params}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+        if (!youtubeAttempts.isCurrent(attempt.id)) return;
+        const data = await response.json() as { error?: { code?: number; status?: string; message?: string; errors?: Array<{ reason?: string }> }; items?: Array<{ id: string; snippet?: { textMessageDetails?: { messageText?: string } }; authorDetails?: { displayName?: string; channelId?: string; authorChannelId?: { value?: string } } }>; nextPageToken?: string; pollingIntervalMillis?: number };
+        if (!youtubeAttempts.isCurrent(attempt.id)) return;
+        if (!response.ok) {
+            const needsReauthentication = response.status === 401
+                || data.error?.status === 'UNAUTHENTICATED'
+                || data.error?.errors?.some(error => error.reason === 'authError' || error.reason === 'invalidCredentials');
+            if (needsReauthentication) {
+                setConnectionStatus('YouTube認証の有効期限が切れました。接続ボタンから再認証してください');
+                return;
+            }
+            const error = new Error(data.error?.message || 'YouTubeコメントを取得できません') as Error & { permanent?: boolean };
+            error.permanent = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
+            throw error;
         }
-        youtubeFirstPoll = false;
-        youtubePageToken = data.nextPageToken ?? youtubePageToken;
-        setConnectionStatus('YouTube接続中', true);
-        youtubePollTimer = window.setTimeout(() => void pollYoutubeChat(liveChatId), Math.max(1000, data.pollingIntervalMillis ?? 5000));
+        nextDelay = Math.max(1000, data.pollingIntervalMillis ?? retryDelay);
+        if (isFirstPoll) {
+            nextPageToken = data.nextPageToken ?? pageToken;
+            nextIsFirstPoll = false;
+        } else {
+            const saves = await Promise.all((data.items ?? []).map(item => {
+                const message = item.snippet?.textMessageDetails?.messageText;
+                if (!message) return true;
+                return consumeComment(item.authorDetails?.displayName ?? '', message, `youtube:${item.id}`, item.authorDetails?.channelId ?? item.authorDetails?.authorChannelId?.value);
+            }));
+            if (!youtubeAttempts.isCurrent(attempt.id)) return;
+            pageSaved = saves.every(Boolean);
+            nextPageToken = pageSaved ? data.nextPageToken ?? pageToken : pageToken;
+        }
+        if (pageSaved) setConnectionStatus('YouTube接続中', true);
     } catch (error) {
-        setConnectionStatus(error instanceof Error ? error.message : 'YouTubeコメントを取得できません');
+        if (!youtubeAttempts.isCurrent(attempt.id)) return;
+        if (error instanceof Error && 'permanent' in error && error.permanent) {
+            setConnectionStatus(error.message);
+            return;
+        }
+        setConnectionStatus(`YouTubeコメントの通信に失敗しました。${Math.ceil(retryDelay / 1000)}秒後に再試行します: ${error instanceof Error ? error.message : '通信エラー'}`);
+        nextPageToken = pageToken;
     }
+    if (!youtubeAttempts.isCurrent(attempt.id) || sourceSettings.source !== 'youtube') return;
+    youtubePollTimer = window.setTimeout(() => void pollYoutubeChat(liveChatId, nextPageToken, nextIsFirstPoll, attempt, accessToken), nextDelay);
 }
 
 $('#connect-youtube')?.addEventListener('click', async () => {
+    window.clearTimeout(youtubePollTimer);
     sourceSettings.youtubeClientId = youtubeClientInput?.value.trim() ?? '';
     sourceSettings.youtubeVideo = youtubeVideoInput?.value.trim() ?? '';
+    const attempt = youtubeAttempts.begin(sourceSettings);
     persistSourceSettings();
-    if (!sourceSettings.youtubeClientId || !sourceSettings.youtubeVideo) {
+    if (!attempt.settings.youtubeClientId || !attempt.settings.youtubeVideo) {
         setConnectionStatus('OAuthクライアントIDと配信URLを入力してください');
         return;
     }
     setConnectionStatus('Google認証を準備中…');
     try {
         await loadScript('https://accounts.google.com/gsi/client', 'google-identity-services');
+        if (!youtubeAttempts.isCurrent(attempt.id) || sourceSettings.source !== 'youtube') return;
         const oauth = window.google?.accounts.oauth2;
         if (!oauth) throw new Error('Google認証ライブラリを読み込めません');
         const tokenClient = oauth.initTokenClient({
-            client_id: sourceSettings.youtubeClientId,
+            client_id: attempt.settings.youtubeClientId,
             scope: 'https://www.googleapis.com/auth/youtube.readonly',
             callback: response => {
+                if (!youtubeAttempts.isCurrent(attempt.id) || sourceSettings.source !== 'youtube') return;
                 if (response.error || !response.access_token) {
                     setConnectionStatus('Google認証に失敗しました');
                     return;
                 }
-                void startYoutubeChat(response.access_token).catch(error => setConnectionStatus(error instanceof Error ? error.message : 'YouTube接続に失敗しました'));
+                void startYoutubeChat(response.access_token, attempt).catch(error => {
+                    if (youtubeAttempts.isCurrent(attempt.id)) setConnectionStatus(error instanceof Error ? error.message : 'YouTube接続に失敗しました');
+                });
             },
         });
         tokenClient.requestAccessToken();
     } catch (error) {
-        setConnectionStatus(error instanceof Error ? error.message : 'YouTubeに接続できません');
+        if (youtubeAttempts.isCurrent(attempt.id)) setConnectionStatus(error instanceof Error ? error.message : 'YouTubeに接続できません');
     }
 });
 
-commentForm?.addEventListener('submit', event => {
+commentForm?.addEventListener('submit', async event => {
     event.preventDefault();
     const name = ($('#comment-name') as HTMLInputElement).value;
     const comment = ($('#comment-text') as HTMLInputElement).value;
@@ -368,7 +470,13 @@ commentForm?.addEventListener('submit', event => {
         if (result) result.textContent = '「170.5cm」のような3桁の身長＋cmが見つかりませんでした。';
         return;
     }
-    const added = addEntry(name, height, undefined, name ? normalizeName(name) : undefined, true);
+    let added: EntryResult;
+    try {
+        added = await addEntry(name, height, undefined, name ? normalizeName(name) : undefined, true);
+    } catch (error) {
+        if (result) result.textContent = `記録を保存できませんでした: ${error instanceof Error ? error.message : '保存エラー'}`;
+        return;
+    }
     if (result) result.textContent = added === 'added'
         ? `${name.trim() || '匿名ランナー'}さんのコメントから ${height.toFixed(1)} cm を記録しました。`
         : 'このリスナーはすでに記録されています。';
@@ -377,29 +485,50 @@ commentForm?.addEventListener('submit', event => {
 });
 
 const participantForm = $('#participant-form') as HTMLFormElement | null;
-participantForm?.addEventListener('submit', event => {
+participantForm?.addEventListener('submit', async event => {
     event.preventDefault();
     const name = ($('#participant-name') as HTMLInputElement).value;
     const height = Number(($('#participant-height') as HTMLInputElement).value);
     if (!Number.isFinite(height) || height < 50 || height > 250) return;
-    addEntry(name, height);
-    participantForm.reset();
-    const confirmation = $('#submit-confirmation');
-    if (confirmation) confirmation.textContent = '参加ありがとう！身長を記録しました。';
+    try {
+        await addEntry(name, height);
+        participantForm.reset();
+        const confirmation = $('#submit-confirmation');
+        if (confirmation) confirmation.textContent = '参加ありがとう！身長を記録しました。';
+    } catch {
+        const confirmation = $('#submit-confirmation');
+        if (confirmation) confirmation.textContent = '記録を保存できませんでした。入力内容を確認して再度お試しください。';
+    }
 });
 
-$('#clear-button')?.addEventListener('click', () => {
-    entries = [];
-    save();
+$('#clear-button')?.addEventListener('click', async () => {
+    try {
+        const committed = await entryStore.update(() => [], readEntries());
+        entries = committed.entries;
+        save();
+    } catch (error) {
+        setConnectionStatus(`リセットを保存できませんでした: ${error instanceof Error ? error.message : '保存エラー'}`);
+    }
 });
 
-$('#entry-list')?.addEventListener('click', event => {
+$('#entry-list')?.addEventListener('click', async event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('.entry-toggle');
     if (!button) return;
-    const entry = entries.find(item => item.id === button.dataset.entryId);
-    if (!entry) return;
-    entry.included = !isIncluded(entry);
-    save();
+    const include = button.textContent?.trim() === '戻す';
+    try {
+        const committed = await entryStore.update(current => {
+            const found = current.some(entry => entry.id === button.dataset.entryId);
+            return {
+                entries: current.map(entry => entry.id === button.dataset.entryId ? { ...entry, included: include } : entry),
+                result: found,
+            };
+        }, readEntries());
+        entries = committed.entries;
+        save();
+        if (!committed.result) setConnectionStatus('対象の記録はすでに削除されています');
+    } catch (error) {
+        setConnectionStatus(`参加者の状態を保存できませんでした: ${error instanceof Error ? error.message : '保存エラー'}`);
+    }
 });
 
 $('#copy-url')?.addEventListener('click', async () => {
