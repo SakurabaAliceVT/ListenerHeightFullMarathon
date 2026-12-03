@@ -287,30 +287,72 @@ describe('page event integration', () => {
 
     test('loads and connects only the corrected OneComme host when the old script finishes late', async () => {
         const app = makeAppEnvironment('onecomme');
-        const setup = jest.fn();
-        const subscribe = jest.fn(() => 1);
-        (app.fakeWindow as { OneSDK?: unknown }).OneSDK = { setup, ready: () => Promise.resolve(), connect: () => Promise.resolve(), subscribe, unsubscribe: () => undefined };
+        const setupA = jest.fn();
+        const setupB = jest.fn();
+        const sdkA = { setup: setupA, ready: () => Promise.resolve(), connect: () => Promise.resolve(), subscribe: jest.fn(() => 1), unsubscribe: () => undefined };
+        const sdkB = { setup: setupB, ready: () => Promise.resolve(), connect: () => Promise.resolve(), subscribe: jest.fn(() => 2), unsubscribe: () => undefined };
         try {
             await app.importApp();
             await app.flush();
             app.element('#onecomme-host').value = 'host-a.local';
             const hostA = app.element('#connect-onecomme').fire('click');
+            await app.flush();
             const scriptA = app.getScript('onecomme-sdk') as FakeElement & { onload?: () => void; onerror?: () => void; src: string };
             expect(scriptA.src).toContain('host-a.local');
 
             app.element('#onecomme-host').value = 'host-b.local';
             const hostB = app.element('#connect-onecomme').fire('click');
-            const scripts = [...app.scripts.values()] as Array<FakeElement & { onload?: () => void; onerror?: () => void; src: string }>;
-            const scriptB = scripts.find(script => script.src.includes('host-b.local'))!;
-            expect(app.scripts.size).toBe(2);
+            expect(app.scripts.size).toBe(1);
 
+            (app.fakeWindow as { OneSDK?: unknown }).OneSDK = sdkA;
             scriptA.onload?.();
             await hostA;
-            expect(setup).not.toHaveBeenCalled();
+            expect(setupA).not.toHaveBeenCalled();
+            await app.flush();
+            const scripts = [...app.scripts.values()] as Array<FakeElement & { onload?: () => void; onerror?: () => void; src: string }>;
+            const scriptB = scripts.find(script => script.src.includes('host-b.local'))!;
+            expect(scriptB).toBeDefined();
+            (app.fakeWindow as { OneSDK?: unknown }).OneSDK = sdkB;
             scriptB.onload?.();
             await hostB;
-            expect(setup).toHaveBeenCalledWith(expect.objectContaining({ host: 'host-b.local' }));
-            expect(subscribe).toHaveBeenCalledTimes(1);
+            expect(setupB).toHaveBeenCalledWith(expect.objectContaining({ host: 'host-b.local' }));
+            expect(sdkB.subscribe).toHaveBeenCalledTimes(1);
+
+            app.element('#onecomme-host').value = 'host-a.local';
+            await app.element('#connect-onecomme').fire('click');
+            expect(setupA).toHaveBeenCalledWith(expect.objectContaining({ host: 'host-a.local' }));
+            expect(app.scripts.size).toBe(2);
+        } finally {
+            app.dispose();
+        }
+    });
+
+    test('does not let an old OneComme save failure overwrite the current source state', async () => {
+        const app = makeAppEnvironment('onecomme');
+        let commentCallback: ((payload: unknown) => void) | undefined;
+        (app.fakeWindow as { OneSDK?: unknown }).OneSDK = {
+            setup: () => undefined,
+            ready: () => Promise.resolve(),
+            connect: () => Promise.resolve(),
+            subscribe: ({ callback }: { callback: (payload: unknown) => void }) => { commentCallback = callback; return 1; },
+            unsubscribe: () => undefined,
+        };
+        try {
+            await app.importApp();
+            await app.flush();
+            const connect = app.element('#connect-onecomme').fire('click');
+            await app.flush();
+            (app.getScript('onecomme-sdk') as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
+            await connect;
+
+            app.database.failCommits = 1;
+            commentCallback?.({ data: { id: 'late-failed-message', displayName: 'Late', userId: 'late', comment: '172cm' } });
+            app.element('#source-mode').value = 'manual';
+            await app.element('#source-mode').fire('change');
+            await app.flush();
+
+            expect(app.element('#connection-status').textContent).toBe('未接続');
+            expect(app.element('#comment-result').textContent).toBe('');
         } finally {
             app.dispose();
         }
@@ -319,13 +361,18 @@ describe('page event integration', () => {
     test('uses a stable unique fallback for YouTube messages without IDs', async () => {
         const app = makeAppEnvironment('youtube');
         const missingIdPage = [
-            { snippet: { textMessageDetails: { messageText: '170cm' } }, authorDetails: { displayName: 'No ID A', channelId: 'channel-a' } },
-            { snippet: { textMessageDetails: { messageText: '180cm' } }, authorDetails: { displayName: 'No ID B', channelId: 'channel-b' } },
+            { snippet: { publishedAt: '2026-12-04T10:00:00Z', textMessageDetails: { messageText: '170cm' } }, authorDetails: { displayName: 'No ID A', channelId: 'channel-a' } },
+            { snippet: { publishedAt: '2026-12-04T10:00:01Z', textMessageDetails: { messageText: '180cm' } }, authorDetails: { displayName: 'No ID B', channelId: 'channel-b' } },
+        ];
+        const replacementPage = [
+            missingIdPage[0],
+            { snippet: { publishedAt: '2026-12-04T10:00:02Z', textMessageDetails: { messageText: '190cm' } }, authorDetails: { displayName: 'No ID C', channelId: 'channel-c' } },
         ];
         const responses = [
             response({ items: [], nextPageToken: 'new-page', pollingIntervalMillis: 1000 }),
-            response({ items: missingIdPage, nextPageToken: 'next-page', pollingIntervalMillis: 1000 }),
-            response({ items: missingIdPage, nextPageToken: 'next-page', pollingIntervalMillis: 1000 }),
+            response({ items: missingIdPage, nextPageToken: 'new-page', pollingIntervalMillis: 1000 }),
+            response({ items: replacementPage, nextPageToken: 'next-page', pollingIntervalMillis: 1000 }),
+            response({ items: replacementPage, nextPageToken: 'next-page', pollingIntervalMillis: 1000 }),
         ];
         app.setFetchHandler(async url => url.includes('/videos?')
             ? response({ items: [{ liveStreamingDetails: { activeLiveChatId: 'chat-no-id' } }] })
@@ -348,9 +395,14 @@ describe('page event integration', () => {
             expect(decodeURIComponent(app.fetchCalls[2])).toContain('pageToken=new-page');
             app.runTimer();
             await app.flush();
-            expect(app.database.state.map(entry => entry.name).sort()).toEqual(['No ID A', 'No ID B']);
+            expect(app.database.state.map(entry => entry.name)).toContain('No ID C');
             expect(decodeURIComponent(app.fetchCalls[3])).toContain('pageToken=new-page');
-            expect(app.database.state).toHaveLength(2);
+            const countAfterRetry = app.database.state.length;
+            expect(countAfterRetry).toBeGreaterThanOrEqual(2);
+            app.runTimer();
+            await app.flush();
+            expect(app.database.state.map(entry => entry.name)).toContain('No ID C');
+            expect(app.database.state).toHaveLength(countAfterRetry);
         } finally {
             app.dispose();
         }
@@ -537,6 +589,7 @@ describe('page event integration', () => {
 
             source.value = 'onecomme';
             await source.fire('change');
+            app.element('#onecomme-host').value = 'ready-stage.local';
             const sdkReady = deferred<void>();
             const subscribe = jest.fn(() => 7);
             const unsubscribe = jest.fn(() => undefined);
@@ -545,6 +598,7 @@ describe('page event integration', () => {
             };
             const oneCommeConnect = app.elements.get('#connect-onecomme')!.fire('click');
             await app.flush();
+            ([...app.scripts.values()].find(script => (script as FakeElement & { src?: string }).src?.includes('ready-stage.local')) as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
             await Promise.resolve();
             source.value = 'manual';
             await source.fire('change');
@@ -555,6 +609,7 @@ describe('page event integration', () => {
 
             source.value = 'onecomme';
             await source.fire('change');
+            app.element('#onecomme-host').value = 'connect-stage.local';
             const connectStage = deferred<void>();
             const connectStageSubscribe = jest.fn(() => 9);
             const connectStageCall = jest.fn(() => connectStage.promise);
@@ -563,6 +618,8 @@ describe('page event integration', () => {
                 subscribe: connectStageSubscribe, unsubscribe: () => undefined,
             };
             const pendingConnect = app.elements.get('#connect-onecomme')!.fire('click');
+            await app.flush();
+            ([...app.scripts.values()].find(script => (script as FakeElement & { src?: string }).src?.includes('connect-stage.local')) as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
             await app.flush();
             expect(connectStageCall).toHaveBeenCalled();
             source.value = 'manual';
@@ -574,6 +631,7 @@ describe('page event integration', () => {
 
             source.value = 'onecomme';
             await source.fire('change');
+            app.element('#onecomme-host').value = 'comments-stage.local';
             const commentCallbacks: Array<(payload: unknown) => void> = [];
             const successfulSdk = {
                 setup: () => undefined, ready: () => Promise.resolve(), connect: () => Promise.resolve(),
@@ -581,7 +639,10 @@ describe('page event integration', () => {
                 unsubscribe: jest.fn(() => undefined),
             };
             (app.fakeWindow as { OneSDK?: unknown }).OneSDK = successfulSdk;
-            await app.elements.get('#connect-onecomme')!.fire('click');
+            const commentsConnect = app.elements.get('#connect-onecomme')!.fire('click');
+            await app.flush();
+            ([...app.scripts.values()].find(script => (script as FakeElement & { src?: string }).src?.includes('comments-stage.local')) as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
+            await commentsConnect;
             expect(commentCallbacks).toHaveLength(1);
             const payload = { data: { id: 'message-1', displayName: 'Listener', comment: '172cm', userId: 'listener-1' } };
             app.database.failCommits = 1;
@@ -739,6 +800,42 @@ describe('page event integration', () => {
         }
     });
 
+    test('keeps skipping YouTube history when the first successful response has no page token', async () => {
+        const app = makeAppEnvironment('youtube');
+        const chatResponses = [
+            response({ items: [{ id: 'history-without-token', snippet: { textMessageDetails: { messageText: '166cm' } }, authorDetails: { displayName: 'History A', channelId: 'history-a' } }], pollingIntervalMillis: 1000 }),
+            response({ items: [{ id: 'history-with-token', snippet: { textMessageDetails: { messageText: '168cm' } }, authorDetails: { displayName: 'History B', channelId: 'history-b' } }], nextPageToken: 'fresh-page', pollingIntervalMillis: 1000 }),
+            response({ items: [{ id: 'new-comment', snippet: { textMessageDetails: { messageText: '180cm' } }, authorDetails: { displayName: 'New listener', channelId: 'new' } }], nextPageToken: 'next-page', pollingIntervalMillis: 1000 }),
+        ];
+        app.setFetchHandler(async url => url.includes('/videos?')
+            ? response({ items: [{ liveStreamingDetails: { activeLiveChatId: 'chat-no-token' } }] })
+            : chatResponses.shift() ?? response({ items: [], nextPageToken: 'next-page' }));
+        try {
+            await app.importApp();
+            await app.flush();
+            let oauthCallback: ((token: { access_token?: string; error?: string }) => void) | undefined;
+            (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
+            const connect = app.element('#connect-youtube').fire('click');
+            (app.getScript('google-identity-services') as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
+            await connect;
+            oauthCallback?.({ access_token: 'no-page-token' });
+            await app.flush();
+            expect(app.database.state).toHaveLength(0);
+
+            app.runTimer();
+            await app.flush();
+            expect(app.database.state).toHaveLength(0);
+            expect(decodeURIComponent(app.fetchCalls[2])).not.toContain('pageToken=');
+
+            app.runTimer();
+            await app.flush();
+            expect(decodeURIComponent(app.fetchCalls[3])).toContain('pageToken=fresh-page');
+            expect(app.database.state.map(entry => entry.name)).toEqual(['New listener']);
+        } finally {
+            app.dispose();
+        }
+    });
+
     test('asks for reconnection and stops polling when YouTube rejects authentication', async () => {
         const app = makeAppEnvironment('youtube');
         app.setFetchHandler(async url => url.includes('/videos?')
@@ -761,6 +858,32 @@ describe('page event integration', () => {
         } finally {
             app.dispose();
         }
+    });
+
+    test('handles empty and non-JSON YouTube 401 responses without retrying', async () => {
+        const verify401 = async (json: () => Promise<unknown>) => {
+            const app = makeAppEnvironment('youtube');
+            app.setFetchHandler(async url => url.includes('/videos?')
+                ? response({ items: [{ liveStreamingDetails: { activeLiveChatId: 'chat-empty-401' } }] })
+                : { ok: false, status: 401, json });
+            try {
+                await app.importApp();
+                await app.flush();
+                let oauthCallback: ((token: { access_token?: string; error?: string }) => void) | undefined;
+                (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
+                const connect = app.element('#connect-youtube').fire('click');
+                (app.getScript('google-identity-services') as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
+                await connect;
+                oauthCallback?.({ access_token: 'expired-token' });
+                await app.flush();
+                expect(app.element('#connection-status').textContent).toContain('接続ボタンから再認証');
+                expect(app.timers.size).toBe(0);
+            } finally {
+                app.dispose();
+            }
+        };
+        await verify401(async () => undefined);
+        await verify401(async () => { throw new SyntaxError('invalid JSON'); });
     });
 
     test('does not render legacy records before IndexedDB confirms them in normal and overlay modes', async () => {

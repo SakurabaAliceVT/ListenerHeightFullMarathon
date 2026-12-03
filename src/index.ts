@@ -46,6 +46,8 @@ const youtubeAttempts = new YoutubeAttemptGate<SourceSettings>();
 let oneCommeAttempt = 0;
 let oneCommeSdk: OneCommeSdk | undefined;
 let oneCommeSubscription: number | undefined;
+let oneCommeSdkLoadQueue: Promise<void> = Promise.resolve();
+const oneCommeSdkCache = new Map<string, OneCommeSdk>();
 let latestEntryId: string | null = null;
 const isIncluded = (entry: Entry) => entry.included !== false;
 const total = () => entries.filter(isIncluded).reduce((sum, entry) => sum + entry.height, 0);
@@ -285,28 +287,56 @@ async function consumeComment(name: string, message: string, id: string, sourceP
     try {
         await addEntry(name, height, id, sourcePersonId, true);
         return true;
-    } catch (error) {
-        showCommentSaveError(error);
+    } catch {
         return false;
     }
 }
 
-function consumeOneCommePayload(payload: unknown) {
-    if (sourceSettings.source !== 'onecomme') return;
+async function consumeOneCommePayload(payload: unknown, isCurrent: () => boolean) {
+    if (!isCurrent()) return;
     if (Array.isArray(payload)) {
-        payload.forEach(consumeOneCommePayload);
+        await Promise.all(payload.map(item => consumeOneCommePayload(item, isCurrent)));
         return;
     }
     if (!payload || typeof payload !== 'object') return;
     const item = payload as Record<string, unknown>;
-    if (Array.isArray(item.comments)) item.comments.forEach(consumeOneCommePayload);
+    if (Array.isArray(item.comments)) await Promise.all(item.comments.map(comment => consumeOneCommePayload(comment, isCurrent)));
     const data = item.data && typeof item.data === 'object' ? (item.data as Record<string, unknown>) : item;
     if (typeof data.comment === 'string') {
         const name = typeof data.displayName === 'string' ? data.displayName : typeof data.name === 'string' ? data.name : '';
         const id = typeof data.id === 'string' ? `onecomme:${data.id}` : `onecomme:${createEntryId()}`;
         const userId = typeof data.userId === 'string' ? `onecomme-user:${data.userId}` : undefined;
-        consumeComment(name, data.comment, id, userId);
+        const saved = await consumeComment(name, data.comment, id, userId);
+        if (!saved && isCurrent()) showCommentSaveError(new Error('保存エラー'));
     }
+}
+
+function loadOneCommeSdk(url: string) {
+    const cached = oneCommeSdkCache.get(url);
+    if (cached) return Promise.resolve(cached);
+    const loading = oneCommeSdkLoadQueue.then(async () => {
+        const existing = oneCommeSdkCache.get(url);
+        if (existing) return existing;
+        await loadScript(url, 'onecomme-sdk');
+        const sdk = window.OneSDK;
+        if (!sdk) throw new Error('わんコメSDKが見つかりません');
+        oneCommeSdkCache.set(url, sdk);
+        return sdk;
+    });
+    oneCommeSdkLoadQueue = loading.then(() => undefined, () => undefined);
+    return loading;
+}
+
+function youtubeFallbackId(pageToken: string, author: string, publishedAt: string, message: string) {
+    const identity = JSON.stringify([pageToken, author, publishedAt, message]);
+    let first = 2166136261;
+    let second = 2246822519;
+    for (let index = 0; index < identity.length; index++) {
+        const code = identity.charCodeAt(index);
+        first = Math.imul(first ^ code, 16777619);
+        second = Math.imul(second ^ code, 3266489917);
+    }
+    return `youtube:fallback:${(first >>> 0).toString(16)}${(second >>> 0).toString(16)}`;
 }
 
 $('#source-mode')?.addEventListener('change', event => {
@@ -338,10 +368,8 @@ $('#connect-onecomme')?.addEventListener('click', async () => {
     persistSourceSettings();
     setConnectionStatus('接続中…');
     try {
-        await loadScript(`http://${settings.host}:${settings.port}/templates/preset/__origin/js/onesdk.js`, 'onecomme-sdk');
+        const sdk = await loadOneCommeSdk(`http://${settings.host}:${settings.port}/templates/preset/__origin/js/onesdk.js`);
         if (attempt !== oneCommeAttempt || sourceSettings.source !== 'onecomme') return;
-        const sdk = window.OneSDK;
-        if (!sdk) throw new Error('わんコメSDKが見つかりません');
         sdk.setup({ protocol: 'ws', host: settings.host, port: settings.port, mode: 'diff', permissions: ['comments'] });
         await sdk.ready();
         if (attempt !== oneCommeAttempt || sourceSettings.source !== 'onecomme') return;
@@ -351,7 +379,8 @@ $('#connect-onecomme')?.addEventListener('click', async () => {
         oneCommeSubscription = sdk.subscribe({
             action: 'comments',
             callback: payload => {
-                if (attempt === oneCommeAttempt && sourceSettings.source === 'onecomme' && sdk === oneCommeSdk) consumeOneCommePayload(payload);
+                const isCurrent = () => attempt === oneCommeAttempt && sourceSettings.source === 'onecomme' && sdk === oneCommeSdk;
+                if (isCurrent()) void consumeOneCommePayload(payload, isCurrent);
             },
         });
         setConnectionStatus('わんコメ接続中', true);
@@ -399,7 +428,11 @@ async function pollYoutubeChat(liveChatId: string, pageToken: string, isFirstPol
     try {
         const response = await fetch(`https://www.googleapis.com/youtube/v3/liveChat/messages?${params}`, { headers: { Authorization: `Bearer ${accessToken}` } });
         if (!youtubeAttempts.isCurrent(attempt.id)) return;
-        const data = await response.json() as { error?: { code?: number; status?: string; message?: string; errors?: Array<{ reason?: string }> }; items?: Array<{ id?: string; snippet?: { textMessageDetails?: { messageText?: string } }; authorDetails?: { displayName?: string; channelId?: string; authorChannelId?: { value?: string } } }>; nextPageToken?: string; pollingIntervalMillis?: number };
+        if (response.status === 401) {
+            setConnectionStatus('YouTube認証の有効期限が切れました。接続ボタンから再認証してください');
+            return;
+        }
+        const data = await response.json() as { error?: { code?: number; status?: string; message?: string; errors?: Array<{ reason?: string }> }; items?: Array<{ id?: string; snippet?: { publishedAt?: string; textMessageDetails?: { messageText?: string } }; authorDetails?: { displayName?: string; channelId?: string; authorChannelId?: { value?: string } } }>; nextPageToken?: string; pollingIntervalMillis?: number };
         if (!youtubeAttempts.isCurrent(attempt.id)) return;
         if (!response.ok) {
             const needsReauthentication = response.status === 401
@@ -422,17 +455,21 @@ async function pollYoutubeChat(liveChatId: string, pageToken: string, isFirstPol
         }
         nextDelay = Math.max(1000, data.pollingIntervalMillis ?? retryDelay);
         if (isFirstPoll) {
-            nextPageToken = data.nextPageToken ?? pageToken;
-            nextIsFirstPoll = false;
+            if (data.nextPageToken) {
+                nextPageToken = data.nextPageToken;
+                nextIsFirstPoll = false;
+            }
         } else {
-            const saves = await Promise.all((data.items ?? []).map((item, index) => {
+            const saves = await Promise.all((data.items ?? []).map(item => {
                 const message = item.snippet?.textMessageDetails?.messageText;
                 if (!message) return true;
-                const id = item.id ? `youtube:${item.id}` : `youtube:fallback:${pageToken || 'first-page'}:${index}`;
-                return consumeComment(item.authorDetails?.displayName ?? '', message, id, item.authorDetails?.channelId ?? item.authorDetails?.authorChannelId?.value);
+                const author = item.authorDetails?.channelId ?? item.authorDetails?.authorChannelId?.value ?? item.authorDetails?.displayName ?? '';
+                const id = item.id ? `youtube:${item.id}` : youtubeFallbackId(pageToken, author, item.snippet?.publishedAt ?? '', message);
+                return consumeComment(item.authorDetails?.displayName ?? '', message, id, author ? `youtube-user:${author}` : undefined);
             }));
             if (!youtubeAttempts.isCurrent(attempt.id)) return;
             pageSaved = saves.every(Boolean);
+            if (!pageSaved) showCommentSaveError(new Error('YouTubeコメントを保存できませんでした'));
             nextPageToken = pageSaved ? data.nextPageToken ?? pageToken : pageToken;
         }
         if (pageSaved) setConnectionStatus('YouTube接続中', true);
