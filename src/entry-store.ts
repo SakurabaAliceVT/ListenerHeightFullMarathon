@@ -46,7 +46,37 @@ export class EntryStore {
     }
 
     read(legacyEntries: StoredEntry[]) {
-        return this.update(entries => entries, legacyEntries);
+        return this.readOrMigrate(legacyEntries);
+    }
+
+    private async readOrMigrate(legacyEntries: StoredEntry[]): Promise<{ entries: StoredEntry[]; result: undefined }> {
+        const db = await this.open();
+        const existing = await new Promise<StoredState | undefined>((resolve, reject) => {
+            const transaction = db.transaction('state', 'readonly');
+            const request = transaction.objectStore('state').get('entries');
+            request.onsuccess = () => resolve(request.result as StoredState | undefined);
+            request.onerror = () => reject(request.error);
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error ?? new Error('参加者データを読み込めません'));
+        });
+        if (existing) return { entries: existing.entries, result: undefined };
+
+        // Recheck in a serialized write transaction before migrating, because another page may
+        // have initialized or reset the store after the read-only transaction completed.
+        return new Promise<{ entries: StoredEntry[]; result: undefined }>((resolve, reject) => {
+            const transaction = db.transaction('state', 'readwrite');
+            const store = transaction.objectStore('state');
+            let entries: StoredEntry[] = [];
+            const request = store.get('entries');
+            request.onsuccess = () => {
+                const current = request.result as StoredState | undefined;
+                entries = current?.entries ?? legacyEntries;
+                if (!current) store.put({ key: 'entries', entries } satisfies StoredState);
+            };
+            transaction.oncomplete = () => resolve({ entries, result: undefined });
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error ?? new Error('参加者データを移行できません'));
+        });
     }
 
     async update<T>(mutate: (entries: StoredEntry[]) => { entries: StoredEntry[]; result: T } | StoredEntry[], legacyEntries: StoredEntry[]): Promise<{ entries: StoredEntry[]; result: T | undefined }> {

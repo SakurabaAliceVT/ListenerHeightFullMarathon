@@ -47,13 +47,16 @@ class FakeIndexedDB {
     delay = 0;
     failOpens = 0;
     failCommits = 0;
+    readonly transactionModes: string[] = [];
+    puts = 0;
     private queue = Promise.resolve();
 
     readonly factory = { open: () => {
         const request: Record<string, unknown> = {};
         const database = {
             createObjectStore: () => undefined,
-            transaction: () => {
+            transaction: (_storeName: string, mode: string) => {
+                this.transactionModes.push(mode);
                 const transaction: Record<string, unknown> = {};
                 const previous = this.queue;
                 let release!: () => void;
@@ -78,6 +81,7 @@ class FakeIndexedDB {
                         return getRequest;
                     },
                     put: (value: { entries: FakeIndexedDB['state'] }) => {
+                        this.puts++;
                         if (this.failCommits > 0) {
                             this.failCommits--;
                             failed = true;
@@ -113,7 +117,7 @@ function makeAppEnvironment(source = 'manual', options: { legacyEntries?: Array<
     const storage = new Map<string, string>([['listener-height-marathon.source.v1', JSON.stringify({ source, onecommeHost: 'localhost', onecommePort: 11180, youtubeClientId: 'client', youtubeVideo: 'https://www.youtube.com/watch?v=abcdefghijk' })]]);
     if (options.legacyEntries) storage.set('listener-height-marathon.entries.v1', JSON.stringify(options.legacyEntries));
     const database = new FakeIndexedDB();
-    const controls = { broadcastFails: false, syncStorageFails: false };
+    const controls = { broadcastFails: false, syncStorageFails: false, getStorageFails: false, setStorageFails: false };
     const timers = new Map<number, () => void>();
     const timerDelays: number[] = [];
     let nextTimerId = 0;
@@ -122,7 +126,7 @@ function makeAppEnvironment(source = 'manual', options: { legacyEntries?: Array<
             if (selector === '.track') return getElement(selector);
             return getElement(selector);
         },
-        getElementById: (id: string) => scripts.get(id) ?? null,
+        getElementById: (id: string) => scripts.get(id) ?? [...scripts.entries()].find(([key]) => key.startsWith(`${id}-`))?.[1] ?? null,
         createElement: () => {
             const script = new FakeElement() as FakeElement & { id: string; src: string; async: boolean; onload?: () => void; onerror?: () => void; remove: () => void };
             script.remove = () => { scripts.delete(script.id); };
@@ -152,8 +156,9 @@ function makeAppEnvironment(source = 'manual', options: { legacyEntries?: Array<
         postMessage() { if (controls.broadcastFails) throw new Error('Broadcast unavailable'); }
     }
     const localStorage = {
-        getItem: (key: string) => storage.get(key) ?? null,
+        getItem: (key: string) => { if (controls.getStorageFails) throw new Error('Storage read denied'); return storage.get(key) ?? null; },
         setItem: (key: string, value: string) => {
+            if (controls.setStorageFails) throw new Error('Storage write denied');
             if (key === 'listener-height-marathon.entries.sync.v1' && controls.syncStorageFails) throw new Error('Storage event unavailable');
             storage.set(key, value);
         },
@@ -174,6 +179,7 @@ function makeAppEnvironment(source = 'manual', options: { legacyEntries?: Array<
     return {
         database, elements, scripts, listeners, fakeWindow, controls, timers, timerDelays, fetchCalls, doc,
         element: (selector: string) => getElement(selector)!,
+        getScript(id: string) { return scripts.get(id) ?? [...scripts.entries()].find(([key]) => key.startsWith(`${id}-`))?.[1]; },
         setFetchHandler(handler: typeof fetchHandler) { fetchHandler = handler; },
         runTimer() {
             const first = timers.entries().next().value as [number, () => void] | undefined;
@@ -194,6 +200,226 @@ function makeAppEnvironment(source = 'manual', options: { legacyEntries?: Array<
 }
 
 describe('page event integration', () => {
+    test('settings storage denials do not block overlay startup or IndexedDB rendering', async () => {
+        const verifyDeniedStorage = async (denied: 'read' | 'write') => {
+            const app = makeAppEnvironment('manual', { search: '?overlay' });
+            app.database.state = [{ id: 'saved', name: 'Saved runner', height: 171, createdAt: 1 }];
+            app.database.hasState = true;
+            if (denied === 'read') app.controls.getStorageFails = true;
+            else app.controls.setStorageFails = true;
+            try {
+                await app.importApp();
+                await app.flush();
+                expect(app.doc.documentElement.classList.contains('overlay-root')).toBe(true);
+                expect(app.element('#entry-count').textContent).toBe('1 人');
+                expect(app.element('#entry-list').innerHTML).toContain('Saved runner');
+                if (denied === 'write') {
+                    app.element('#multiplier').value = '2';
+                    await app.element('#multiplier').fire('input');
+                    expect(app.element('#stat-goal').textContent).toContain('84.39');
+                }
+            } finally {
+                app.dispose();
+            }
+        };
+        await verifyDeniedStorage('read');
+        await verifyDeniedStorage('write');
+    });
+
+    test('reads existing IndexedDB records without a write transaction', async () => {
+        const app = makeAppEnvironment();
+        app.database.state = [{ id: 'existing', name: 'Existing', height: 172, createdAt: 1 }];
+        app.database.hasState = true;
+        app.database.failCommits = 1;
+        try {
+            await app.importApp();
+            await app.flush();
+            expect(app.database.transactionModes).toEqual(['readonly']);
+            expect(app.database.puts).toBe(0);
+            expect(app.element('#entry-list').innerHTML).toContain('Existing');
+        } finally {
+            app.dispose();
+        }
+    });
+
+    test('accepts fractional manual heights and rejects values outside the supported range', async () => {
+        const app = makeAppEnvironment();
+        try {
+            await app.importApp();
+            await app.flush();
+            const form = app.element('#height-form');
+            app.element('#runner-name').value = 'Fractional';
+            app.element('#runner-height').value = '170.55';
+            await form.fire('submit');
+            expect(app.database.state.map(entry => entry.height)).toEqual([170.55]);
+            app.element('#runner-name').value = 'Minimum';
+            app.element('#runner-height').value = '50';
+            await form.fire('submit');
+            app.element('#runner-name').value = 'Maximum';
+            app.element('#runner-height').value = '250';
+            await form.fire('submit');
+            app.element('#runner-name').value = 'Too short';
+            app.element('#runner-height').value = '49.99';
+            await form.fire('submit');
+            app.element('#runner-height').value = '250.01';
+            await form.fire('submit');
+            expect(app.database.state.map(entry => entry.height)).toEqual([170.55, 50, 250]);
+        } finally {
+            app.dispose();
+        }
+    });
+
+    test('uses the same fractional precision in the comment list and confirmation', async () => {
+        const app = makeAppEnvironment();
+        try {
+            await app.importApp();
+            await app.flush();
+            app.element('#comment-name').value = 'Fractional';
+            app.element('#comment-text').value = '170.55cm';
+            await app.element('#comment-form').fire('submit');
+            expect(app.element('#entry-list').innerHTML).toContain('170.55 cm');
+            expect(app.element('#comment-result').textContent).toContain('170.55 cm');
+            expect(app.element('#comment-result').textContent).not.toContain('170.6 cm');
+        } finally {
+            app.dispose();
+        }
+    });
+
+    test('loads and connects only the corrected OneComme host when the old script finishes late', async () => {
+        const app = makeAppEnvironment('onecomme');
+        const setup = jest.fn();
+        const subscribe = jest.fn(() => 1);
+        (app.fakeWindow as { OneSDK?: unknown }).OneSDK = { setup, ready: () => Promise.resolve(), connect: () => Promise.resolve(), subscribe, unsubscribe: () => undefined };
+        try {
+            await app.importApp();
+            await app.flush();
+            app.element('#onecomme-host').value = 'host-a.local';
+            const hostA = app.element('#connect-onecomme').fire('click');
+            const scriptA = app.getScript('onecomme-sdk') as FakeElement & { onload?: () => void; onerror?: () => void; src: string };
+            expect(scriptA.src).toContain('host-a.local');
+
+            app.element('#onecomme-host').value = 'host-b.local';
+            const hostB = app.element('#connect-onecomme').fire('click');
+            const scripts = [...app.scripts.values()] as Array<FakeElement & { onload?: () => void; onerror?: () => void; src: string }>;
+            const scriptB = scripts.find(script => script.src.includes('host-b.local'))!;
+            expect(app.scripts.size).toBe(2);
+
+            scriptA.onload?.();
+            await hostA;
+            expect(setup).not.toHaveBeenCalled();
+            scriptB.onload?.();
+            await hostB;
+            expect(setup).toHaveBeenCalledWith(expect.objectContaining({ host: 'host-b.local' }));
+            expect(subscribe).toHaveBeenCalledTimes(1);
+        } finally {
+            app.dispose();
+        }
+    });
+
+    test('uses a stable unique fallback for YouTube messages without IDs', async () => {
+        const app = makeAppEnvironment('youtube');
+        const missingIdPage = [
+            { snippet: { textMessageDetails: { messageText: '170cm' } }, authorDetails: { displayName: 'No ID A', channelId: 'channel-a' } },
+            { snippet: { textMessageDetails: { messageText: '180cm' } }, authorDetails: { displayName: 'No ID B', channelId: 'channel-b' } },
+        ];
+        const responses = [
+            response({ items: [], nextPageToken: 'new-page', pollingIntervalMillis: 1000 }),
+            response({ items: missingIdPage, nextPageToken: 'next-page', pollingIntervalMillis: 1000 }),
+            response({ items: missingIdPage, nextPageToken: 'next-page', pollingIntervalMillis: 1000 }),
+        ];
+        app.setFetchHandler(async url => url.includes('/videos?')
+            ? response({ items: [{ liveStreamingDetails: { activeLiveChatId: 'chat-no-id' } }] })
+            : responses.shift() ?? response({ items: [], nextPageToken: 'next-page', pollingIntervalMillis: 1000 }));
+        try {
+            await app.importApp();
+            await app.flush();
+            let oauthCallback: ((token: { access_token?: string; error?: string }) => void) | undefined;
+            (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
+            const connect = app.element('#connect-youtube').fire('click');
+            (app.getScript('google-identity-services') as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
+            await connect;
+            oauthCallback?.({ access_token: 'no-id-token' });
+            await app.flush();
+            expect(decodeURIComponent(app.fetchCalls[1])).toContain('part=id,snippet,authorDetails');
+            app.database.failCommits = 1;
+            app.runTimer();
+            await app.flush();
+            expect(app.database.state).toHaveLength(1);
+            expect(decodeURIComponent(app.fetchCalls[2])).toContain('pageToken=new-page');
+            app.runTimer();
+            await app.flush();
+            expect(app.database.state.map(entry => entry.name).sort()).toEqual(['No ID A', 'No ID B']);
+            expect(decodeURIComponent(app.fetchCalls[3])).toContain('pageToken=new-page');
+            expect(app.database.state).toHaveLength(2);
+        } finally {
+            app.dispose();
+        }
+    });
+
+    test('retries YouTube rate limits with the same page and stops when the chat ends', async () => {
+        const app = makeAppEnvironment('youtube');
+        const responses = [
+            response({ items: [], nextPageToken: 'fresh', pollingIntervalMillis: 1000 }),
+            response({ error: { message: 'quota', errors: [{ reason: 'rateLimitExceeded' }] } }, 403),
+            response({ items: [{ id: 'after-limit', snippet: { textMessageDetails: { messageText: '173cm' } }, authorDetails: { displayName: 'After limit', channelId: 'after' } }], nextPageToken: 'after', pollingIntervalMillis: 1000 }),
+            response({ error: { message: 'ended', errors: [{ reason: 'liveChatEnded' }] } }, 403),
+        ];
+        app.setFetchHandler(async url => url.includes('/videos?')
+            ? response({ items: [{ liveStreamingDetails: { activeLiveChatId: 'chat-limits' } }] })
+            : responses.shift() ?? response({ items: [], nextPageToken: 'after', pollingIntervalMillis: 1000 }));
+        try {
+            await app.importApp();
+            await app.flush();
+            let oauthCallback: ((token: { access_token?: string; error?: string }) => void) | undefined;
+            (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
+            const connect = app.element('#connect-youtube').fire('click');
+            (app.getScript('google-identity-services') as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
+            await connect;
+            oauthCallback?.({ access_token: 'rate-token' });
+            await app.flush();
+            app.runTimer();
+            await app.flush();
+            expect(app.timerDelays.at(-1)).toBe(30000);
+            expect(app.elements.get('#connection-status')?.textContent).toContain('30秒後に再試行');
+            app.runTimer();
+            await app.flush();
+            expect(decodeURIComponent(app.fetchCalls[3])).toContain('pageToken=fresh');
+            expect(app.database.state.map(entry => entry.name)).toEqual(['After limit']);
+            app.runTimer();
+            await app.flush();
+            expect(app.elements.get('#connection-status')?.textContent).toContain('ended');
+            expect(app.timers.size).toBe(0);
+        } finally {
+            app.dispose();
+        }
+    });
+
+    test('shows Google popup errors and ignores a stale OAuth error after source change', async () => {
+        const app = makeAppEnvironment('youtube');
+        try {
+            await app.importApp();
+            await app.flush();
+            let errorCallback: ((error: { type: string; message?: string }) => void) | undefined;
+            (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ error_callback }: { error_callback?: typeof errorCallback }) => { errorCallback = error_callback; return { requestAccessToken: () => undefined }; } } } };
+            const button = app.element('#connect-youtube');
+            const connect = button.fire('click');
+            (app.getScript('google-identity-services') as (FakeElement & { onload?: () => void }) | undefined)?.onload?.();
+            await connect;
+            errorCallback?.({ type: 'popup_closed' });
+            expect(app.element('#connection-status').textContent).toContain('キャンセル');
+            const reconnect = button.fire('click');
+            await reconnect;
+            errorCallback?.({ type: 'popup_failed_to_open' });
+            expect(app.element('#connection-status').textContent).toContain('ポップアップを開けません');
+            const staleCallback = errorCallback;
+            await app.element('#source-mode').fire('change');
+            staleCallback?.({ type: 'popup_closed' });
+            expect(app.element('#connection-status').textContent).toBe('未接続');
+        } finally {
+            app.dispose();
+        }
+    });
+
     test('shows transaction failures, retries the same comment ID, and applies stale toggle intent', async () => {
         const app = makeAppEnvironment();
         try {
@@ -221,8 +447,9 @@ describe('page event integration', () => {
 
             const entryList = app.elements.get('#entry-list')!;
             const exclude = new FakeElement();
-            exclude.textContent = '除外';
+            exclude.textContent = '任意の表示文言';
             exclude.dataset.entryId = app.database.state[0].id;
+            exclude.dataset.action = 'exclude';
             exclude.pointTo(exclude);
             await entryList.fire('click', exclude);
             await entryList.fire('click', exclude);
@@ -230,8 +457,9 @@ describe('page event integration', () => {
             expect(app.element('#entry-count').textContent).toBe('0 人');
 
             const restore = new FakeElement();
-            restore.textContent = '戻す';
+            restore.textContent = '別の表示文言';
             restore.dataset.entryId = app.database.state[0].id;
+            restore.dataset.action = 'include';
             restore.pointTo(restore);
             await entryList.fire('click', restore);
             await entryList.fire('click', restore);
@@ -281,7 +509,7 @@ describe('page event integration', () => {
             (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
             const youtubeConnect = youtubeButton.fire('click');
             await Promise.resolve();
-            const googleScript = app.scripts.get('google-identity-services') as (FakeElement & { onload?: () => void });
+            const googleScript = app.getScript('google-identity-services') as (FakeElement & { onload?: () => void });
             googleScript.onload?.();
             await youtubeConnect;
             expect(oauthCallback).toBeDefined();
@@ -299,7 +527,7 @@ describe('page event integration', () => {
             (app.fakeWindow as { OneSDK?: unknown }).OneSDK = { setup: loadStageSetup, ready: () => Promise.resolve(), connect: () => Promise.resolve(), subscribe: loadStageSubscribe, unsubscribe: () => undefined };
             const pendingLoad = app.elements.get('#connect-onecomme')!.fire('click');
             await app.flush();
-            const sdkScript = app.scripts.get('onecomme-sdk') as (FakeElement & { onload?: () => void });
+            const sdkScript = app.getScript('onecomme-sdk') as (FakeElement & { onload?: () => void });
             source.value = 'manual';
             await source.fire('change');
             sdkScript.onload?.();
@@ -405,7 +633,7 @@ describe('page event integration', () => {
             let oauthCallback: ((token: { access_token?: string; error?: string }) => void) | undefined;
             (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
             const connect = app.element('#connect-youtube').fire('click');
-            const sdkScript = app.scripts.get('google-identity-services') as (FakeElement & { onload?: () => void });
+            const sdkScript = app.getScript('google-identity-services') as (FakeElement & { onload?: () => void });
             sdkScript.onload?.();
             await connect;
             oauthCallback?.({ access_token: 'test-token' });
@@ -483,7 +711,7 @@ describe('page event integration', () => {
             let oauthCallback: ((token: { access_token?: string; error?: string }) => void) | undefined;
             (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
             const connect = app.element('#connect-youtube').fire('click');
-            const sdkScript = app.scripts.get('google-identity-services') as (FakeElement & { onload?: () => void });
+            const sdkScript = app.getScript('google-identity-services') as (FakeElement & { onload?: () => void });
             sdkScript.onload?.();
             await connect;
             oauthCallback?.({ access_token: 'first-retry-token' });
@@ -522,7 +750,7 @@ describe('page event integration', () => {
             let oauthCallback: ((token: { access_token?: string; error?: string }) => void) | undefined;
             (app.fakeWindow as { google?: unknown }).google = { accounts: { oauth2: { initTokenClient: ({ callback }: { callback: typeof oauthCallback }) => { oauthCallback = callback; return { requestAccessToken: () => undefined }; } } } };
             const connect = app.element('#connect-youtube').fire('click');
-            const sdkScript = app.scripts.get('google-identity-services') as (FakeElement & { onload?: () => void });
+            const sdkScript = app.getScript('google-identity-services') as (FakeElement & { onload?: () => void });
             sdkScript.onload?.();
             await connect;
             oauthCallback?.({ access_token: 'expired-token' });
@@ -546,7 +774,7 @@ describe('page event integration', () => {
             await normal.importApp();
             expect(normal.element('#entry-count').textContent).toBe('0 人');
             expect(normal.element('#entry-list').innerHTML).not.toContain('Included old');
-            await normal.flush(70);
+            await normal.flush(150);
             expect(normal.element('#entry-count').textContent).toBe('1 人');
             expect(normal.element('#entry-list').innerHTML).toContain('Included old');
             expect(normal.database.state.find(entry => entry.id === 'excluded-old')?.included).toBe(false);
@@ -563,7 +791,7 @@ describe('page event integration', () => {
             expect(overlay.element('#entry-count').textContent).toBe('0 人');
             expect(overlay.element('#entry-list').innerHTML).not.toContain('Included old');
             expect(overlay.doc.documentElement.classList.contains('overlay-root')).toBe(true);
-            await overlay.flush(70);
+            await overlay.flush(150);
             expect(overlay.element('#entry-count').textContent).toBe('0 人');
             expect(overlay.element('#remaining').textContent).toBe('42,195 m');
             expect(overlay.element('#entry-list').innerHTML).not.toContain('Included old');

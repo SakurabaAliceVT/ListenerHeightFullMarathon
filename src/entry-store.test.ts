@@ -6,13 +6,18 @@ class FakeIndexedDB {
     private queue = Promise.resolve();
     openFailures = 0;
     opens = 0;
+    puts = 0;
+    failPuts = 0;
+    readonly transactionModes: string[] = [];
+    get stateSnapshot() { return this.state; }
     readonly factory = {
         open: () => {
             this.opens++;
             const request: Record<string, unknown> = {};
             const db = {
                 createObjectStore: () => undefined,
-                transaction: () => {
+                transaction: (_storeName: string, mode: string) => {
+                    this.transactionModes.push(mode);
                     const transaction: Record<string, unknown> = {};
                     const previous = this.queue;
                     let release!: () => void;
@@ -30,7 +35,11 @@ class FakeIndexedDB {
                             }, 0));
                             return getRequest;
                         },
-                        put: (value: { entries: StoredEntry[] }) => { this.state = value.entries; },
+                        put: (value: { entries: StoredEntry[] }) => {
+                            this.puts++;
+                            if (this.failPuts > 0) { this.failPuts--; return; }
+                            this.state = value.entries;
+                        },
                     };
                     transaction.objectStore = () => store;
                     return transaction;
@@ -80,6 +89,45 @@ describe('EntryStore', () => {
         expect((await store.read([entry('old', 'Old')])).entries.map(item => item.id)).toEqual(['old']);
         expect((await store.update(() => [], [])).entries).toEqual([]);
         expect((await store.read([entry('stale', 'Stale')])).entries).toEqual([]);
+    });
+
+    test('reads existing state readonly without putting it back', async () => {
+        const indexedDB = new FakeIndexedDB();
+        indexedDB['state'] = [entry('saved', 'Saved')];
+        const store = new EntryStore(indexedDB.factory);
+        indexedDB.failPuts = 1;
+
+        await expect(store.read([entry('legacy', 'Legacy')])).resolves.toMatchObject({ entries: [entry('saved', 'Saved')] });
+        expect(indexedDB.transactionModes).toEqual(['readonly']);
+        expect(indexedDB.puts).toBe(0);
+    });
+
+    test('concurrent missing-state reads recheck before one-time migration', async () => {
+        const indexedDB = new FakeIndexedDB();
+        const screenA = new EntryStore(indexedDB.factory);
+        const screenB = new EntryStore(indexedDB.factory);
+        const [a, b] = await Promise.all([
+            screenA.read([entry('legacy-a', 'Legacy A')]),
+            screenB.read([entry('legacy-b', 'Legacy B')]),
+        ]);
+        expect(a.entries).toEqual([entry('legacy-a', 'Legacy A')]);
+        expect(b.entries).toEqual([entry('legacy-a', 'Legacy A')]);
+        expect(indexedDB.puts).toBe(1);
+        expect(indexedDB.transactionModes).toEqual(['readonly', 'readonly', 'readwrite', 'readwrite']);
+    });
+
+    test('a concurrent reset wins over a pending legacy migration', async () => {
+        const indexedDB = new FakeIndexedDB();
+        const reader = new EntryStore(indexedDB.factory);
+        const resetter = new EntryStore(indexedDB.factory);
+        const [readResult, resetResult] = await Promise.all([
+            reader.read([entry('stale-legacy', 'Stale Legacy')]),
+            resetter.update(() => [], []),
+        ]);
+        expect(resetResult.entries).toEqual([]);
+        expect(readResult.entries).toEqual([]);
+        expect(indexedDB.stateSnapshot).toEqual([]);
+        expect(indexedDB.puts).toBe(1);
     });
 
     test('reopens the database after the first open failure', async () => {

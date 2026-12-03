@@ -6,6 +6,7 @@ type FakeScript = { id?: string; dataset: Record<string, string>; src?: string; 
 function makeDocument() {
     const scripts: FakeScript[] = [];
     const documentRef = {
+        baseURI: 'http://localhost/',
         getElementById: (id: string) => scripts.find(script => script.id === id) as unknown as HTMLElement ?? null,
         createElement: () => {
             const script: FakeScript = {
@@ -35,13 +36,32 @@ describe('SDK script loading', () => {
         expect(scripts[0].dataset.loaded).toBe('true');
     });
 
-    test('shares one in-flight request with every caller', async () => {
+    test('shares only the same URL and loads a changed host independently', async () => {
         const { documentRef, scripts } = makeDocument();
         const loadScript = createScriptLoader(documentRef);
-        const first = loadScript('/sdk.js', 'sdk');
-        const second = loadScript('/sdk.js', 'sdk');
-        expect(scripts).toHaveLength(1);
+        const first = loadScript('http://host-a/sdk.js', 'sdk');
+        const same = loadScript('http://host-a/sdk.js', 'sdk');
+        const second = loadScript('http://host-b/sdk.js', 'sdk');
+        expect(scripts).toHaveLength(2);
+        expect(first).toBe(same);
+        expect(first).not.toBe(second);
+        expect(scripts.map(script => script.src)).toEqual(['http://host-a/sdk.js', 'http://host-b/sdk.js']);
         scripts[0].onload?.();
-        await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
+        await expect(first).resolves.toBeUndefined();
+        scripts[1].onload?.();
+        await expect(second).resolves.toBeUndefined();
+    });
+
+    test('a late old-host failure cannot remove the new-host script', async () => {
+        const { documentRef, scripts } = makeDocument();
+        const loadScript = createScriptLoader(documentRef);
+        const oldHost = loadScript('http://host-a/sdk.js', 'sdk');
+        const newHost = loadScript('http://host-b/sdk.js', 'sdk');
+        scripts[0].onerror?.();
+        await expect(oldHost).rejects.toThrow('host-a');
+        expect(scripts.map(script => script.src)).toEqual(['http://host-b/sdk.js']);
+        scripts[0].onload?.();
+        await expect(newHost).resolves.toBeUndefined();
+        await expect(loadScript('http://host-b/sdk.js', 'sdk')).resolves.toBeUndefined();
     });
 });

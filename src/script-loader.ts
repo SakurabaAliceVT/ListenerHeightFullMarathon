@@ -1,13 +1,24 @@
+function scriptElementId(id: string, src: string) {
+    let hash = 2166136261;
+    for (const character of src) {
+        hash ^= character.charCodeAt(0);
+        hash = Math.imul(hash, 16777619);
+    }
+    return `${id}-${(hash >>> 0).toString(36)}`;
+}
+
 export function createScriptLoader(documentRef: Document) {
     const inFlight = new Map<string, Promise<void>>();
     return function loadScript(src: string, id: string) {
-        const active = inFlight.get(id);
+        const active = inFlight.get(src);
         if (active) return active;
         const loading = new Promise<void>((resolve, reject) => {
-            const existing = documentRef.getElementById(id) as HTMLScriptElement | null;
-            if (existing?.dataset.loaded === 'true') return resolve();
+            const elementId = scriptElementId(id, src);
+            const existing = documentRef.getElementById(elementId) as HTMLScriptElement | null;
+            const existingUrl = existing?.src ? new URL(existing.src, documentRef.baseURI).href : '';
+            if (existing?.dataset.loaded === 'true' && existingUrl === new URL(src, documentRef.baseURI).href) return resolve();
             const script = existing ?? documentRef.createElement('script');
-            script.id = id;
+            script.id = elementId;
             script.src = src;
             script.async = true;
             script.onload = () => {
@@ -20,9 +31,9 @@ export function createScriptLoader(documentRef: Document) {
             };
             if (!existing) documentRef.head.append(script);
         });
-        inFlight.set(id, loading);
+        inFlight.set(src, loading);
         void loading.finally(() => {
-            if (inFlight.get(id) === loading) inFlight.delete(id);
+            if (inFlight.get(src) === loading) inFlight.delete(src);
         }).catch(() => undefined);
         return loading;
     };
